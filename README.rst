@@ -110,6 +110,12 @@ the work factor merely pass the desired number of rounds to
     ... else:
     ...     print("It Does not Match :(")
 
+The supported cost range is ``4..=31``. Passing an out-of-range ``rounds``
+to ``gensalt``, or parsing a hash string whose cost is outside that range,
+raises ``bcrypt.InvalidCost`` (a ``ValueError`` subclass). A corrupted salt
+or otherwise malformed hash still raises a plain ``ValueError`` with the
+message ``Invalid salt``, so migration code can tell the two cases apart.
+
 
 Adjustable Prefix
 ~~~~~~~~~~~~~~~~~
@@ -123,12 +129,20 @@ As of 3.0.0 the ``$2y$`` prefix is still supported in ``hashpw`` but deprecated.
 Maximum Password Length
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-Passing ``hashpw`` a password longer than 72 bytes now raises a ``ValueError``.
-Previously the password was silently truncated, following the behavior of the 
-original OpenBSD ``bcrypt`` implementation. To work around this, a common approach is to hash a
-password with a cryptographic hash (such as ``sha256``) and then base64
-encode it to prevent NULL byte problems before hashing the result with
-``bcrypt``:
+bcrypt only incorporates the first 72 bytes of a password. ``hashpw``
+rejects a password longer than 72 bytes with a ``ValueError`` rather than
+silently truncating it. ``checkpw`` uses the same shared 72-byte criterion
+but reports an over-long password as ``False`` instead of raising, so a login
+flow treats it exactly like a wrong password. The ``kdf`` function is
+``bcrypt_pbkdf`` (a PBKDF2-style KDF) and does not share this limit:
+passwords longer than 72 bytes, including the 400+ byte vectors in the test
+suite, are accepted.
+
+Historically ``hashpw`` silently truncated passwords, following the behavior
+of the original OpenBSD ``bcrypt`` implementation. To work around the limit, a
+common approach is to hash a password with a cryptographic hash (such as
+``sha256``) and then base64 encode it to prevent NULL byte problems before
+hashing the result with ``bcrypt``:
 
 .. code:: pycon
 

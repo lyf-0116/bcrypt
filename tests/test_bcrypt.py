@@ -195,7 +195,13 @@ def test_gensalt_rounds_valid(rounds, expected_prefix):
 
 @pytest.mark.parametrize("rounds", list(range(1, 4)))
 def test_gensalt_rounds_invalid(rounds):
-    with pytest.raises(ValueError):
+    with pytest.raises(bcrypt.InvalidCost):
+        bcrypt.gensalt(rounds)
+
+
+@pytest.mark.parametrize("rounds", [32, 100, 65535])
+def test_gensalt_rounds_out_of_range(rounds):
+    with pytest.raises(bcrypt.InvalidCost):
         bcrypt.gensalt(rounds)
 
 
@@ -247,10 +253,50 @@ def test_hashpw_raises_correctly_for_long_passwords(pw_length, should_raise):
     salt = b"$2b$04$xnFVhJsTzsFBTeP3PpgbMe"
 
     if should_raise:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="72 bytes"):
             bcrypt.hashpw(password, salt)
     else:
         bcrypt.hashpw(password, salt)
+
+
+@pytest.mark.parametrize("pw_length", [71, 72])
+def test_checkpw_matches_boundary_length_passwords(pw_length):
+    password = b"\xaa" * pw_length
+    salt = b"$2b$04$xnFVhJsTzsFBTeP3PpgbMe"
+    hashed = bcrypt.hashpw(password, salt)
+
+    assert bcrypt.checkpw(password, hashed) is True
+    assert bcrypt.checkpw(b"\xbb" * pw_length, hashed) is False
+
+
+@pytest.mark.parametrize("pw_length", [73, 100, 4096])
+def test_checkpw_long_password_folds_to_false(pw_length):
+    password = b"\xaa" * pw_length
+    hashed = bcrypt.hashpw(b"short-password", bcrypt.gensalt(4))
+
+    # The shared 72-byte criterion folds to a failed check instead of raising:
+    # a login caller sees False exactly like a wrong password.
+    assert bcrypt.checkpw(password, hashed) is False
+
+
+def test_password_length_limit_does_not_apply_to_kdf():
+    password = b"\xaa" * 73
+    salt = b"$2b$04$xnFVhJsTzsFBTeP3PpgbMe"
+
+    with pytest.raises(ValueError, match="72 bytes"):
+        bcrypt.hashpw(password, salt)
+    assert (
+        bcrypt.checkpw(password, bcrypt.hashpw(b"plain-password", salt))
+        is False
+    )
+
+    # bcrypt-pbkdf has no 72-byte cap; the 400+ byte Lorem ipsum vector in
+    # `test_kdf` pins the same exemption with an exact derived key.
+    derived = bcrypt.kdf(password, b"salt", 32, 4, ignore_few_rounds=True)
+    assert len(derived) == 32
+    assert (
+        bcrypt.kdf(password, b"salt", 32, 4, ignore_few_rounds=True) == derived
+    )
 
 
 def test_hashpw_invalid():
@@ -283,6 +329,26 @@ def test_checkpw_bad_salt():
         bcrypt.checkpw(b"password", b"$2b$12$incorrect")
 
 
+def test_invalid_cost_is_distinct_value_error():
+    assert issubclass(bcrypt.InvalidCost, ValueError)
+
+    out_of_range_hashes = [
+        b"$2b$3$mdEQPMOtfPX.WGZNXgF66OhmBlOGKEd66SQ7DyJPGucYYmvTJYviy",
+        b"$2b$32$" + b"A" * 53,
+        b"$2a$0$" + b"A" * 53,
+    ]
+    for hashed in out_of_range_hashes:
+        with pytest.raises(bcrypt.InvalidCost):
+            bcrypt.hashpw(b"password", hashed)
+        with pytest.raises(bcrypt.InvalidCost):
+            bcrypt.checkpw(b"password", hashed)
+
+    # A malformed cost field is still a generic invalid salt, not InvalidCost.
+    with pytest.raises(ValueError) as exc_info:
+        bcrypt.hashpw(b"password", b"$2b$xx$" + b"A" * 53)
+    assert not isinstance(exc_info.value, bcrypt.InvalidCost)
+
+
 def test_checkpw_str_password():
     with pytest.raises(TypeError):
         bcrypt.checkpw("password", b"$2b$04$cVWp4XaNU8a4v1uMRum2SO")  # type: ignore[arg-type]
@@ -304,10 +370,11 @@ def test_hashpw_str_salt():
 
 
 def test_checkpw_nul_byte():
-    bcrypt.checkpw(
-        b"abc\0def",
-        b"$2b$04$2Siw3Nv3Q/gTOIPetAyPr.GNj3aO0lb1E5E9UumYGKjP9BYqlNWJe",
-    )
+    salt = bcrypt.gensalt(4)
+    hashed = bcrypt.hashpw(b"abc\0def", salt)
+
+    assert bcrypt.checkpw(b"abc\0def", hashed) is True
+    assert bcrypt.checkpw(b"abc\0deg", hashed) is False
 
     with pytest.raises(ValueError):
         bcrypt.checkpw(

@@ -11,6 +11,7 @@
 # limitations under the License.
 
 from ._bcrypt import (
+    InvalidCost,
     __author__,
     __copyright__,
     __email__,
@@ -28,6 +29,7 @@ from ._bcrypt import (
 )
 
 __all__ = [
+    "InvalidCost",
     "__author__",
     "__copyright__",
     "__email__",

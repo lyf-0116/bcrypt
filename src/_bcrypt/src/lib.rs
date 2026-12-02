@@ -25,6 +25,51 @@ pub const BASE64_ENGINE: base64::engine::GeneralPurpose = base64::engine::Genera
     base64::engine::general_purpose::NO_PAD,
 );
 
+/// bcrypt only incorporates the first 72 bytes of a password. The bcrypt
+/// entry points reject longer passwords instead of silently truncating them.
+/// `bcrypt.kdf` (bcrypt-pbkdf) is a different construction and has no such
+/// limit, so it must not use this check.
+pub const BCRYPT_MAX_PASSWORD_LENGTH: usize = 72;
+
+/// Supported bcrypt cost (log2 rounds) range. This is the single source of
+/// truth used both when generating salts and when parsing hash strings.
+pub const MIN_COST: u32 = 4;
+pub const MAX_COST: u32 = 31;
+
+pyo3::create_exception!(
+    _bcrypt,
+    InvalidCost,
+    pyo3::exceptions::PyValueError,
+    "The bcrypt cost/rounds value is outside the supported range of 4..=31."
+);
+
+fn invalid_salt_error() -> pyo3::PyErr {
+    pyo3::exceptions::PyValueError::new_err("Invalid salt")
+}
+
+/// Shared 72-byte password-length criterion for `hashpw` and `checkpw`.
+fn validate_password_length(password: &[u8]) -> pyo3::PyResult<()> {
+    if password.len() > BCRYPT_MAX_PASSWORD_LENGTH {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "password cannot be longer than 72 bytes, truncate manually if necessary (e.g. my_password[:72])",
+        ));
+    }
+    Ok(())
+}
+
+/// Shared cost-range criterion. Out-of-range costs in parsed hashes raise a
+/// dedicated `InvalidCost` (a `ValueError` subclass) instead of being reported
+/// as `Invalid salt`, so migration tooling can tell cost problems apart from
+/// corrupted salt/hash strings.
+fn validate_cost(cost: u32) -> pyo3::PyResult<()> {
+    if !(MIN_COST..=MAX_COST).contains(&cost) {
+        return Err(InvalidCost::new_err(format!(
+            "Invalid cost {cost}: bcrypt cost must be between {MIN_COST} and {MAX_COST}"
+        )));
+    }
+    Ok(())
+}
+
 #[pyo3::pyfunction]
 #[pyo3(signature = (rounds=12, prefix=None), text_signature = "(rounds=12, prefix=b'2b')")]
 fn gensalt<'p>(
@@ -40,9 +85,7 @@ fn gensalt<'p>(
         ));
     }
 
-    if !(4..=31).contains(&rounds) {
-        return Err(pyo3::exceptions::PyValueError::new_err("Invalid rounds"));
-    }
+    validate_cost(u32::from(rounds))?;
 
     let mut salt = [0; 16];
     getrandom::fill(&mut salt).unwrap();
@@ -81,23 +124,17 @@ fn hashpw<'p>(
     // OpenBSD implementation did/does this.
     // We prefer to raise a ValueError in this case - if the user _wants_ to truncate,
     // they can always do so manually by passing s[:72] instead of s into hashpw().
-
-    if password.len() > 72 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "password cannot be longer than 72 bytes, truncate manually if necessary (e.g. my_password[:72])",
-        ));
-    }
+    validate_password_length(password)?;
 
     // salt here is not just the salt bytes, but rather an encoded value
     // containing a version number, number of rounds, and the salt.
     // Should be [prefix, cost, hash]. This logic is copied from `bcrypt`
-    let invalid_salt = || pyo3::exceptions::PyValueError::new_err("Invalid salt");
     let mut parts = salt.split(|&b| b == b'$').filter(|s| !s.is_empty());
-    let raw_version = parts.next().ok_or_else(invalid_salt)?;
-    let raw_cost = parts.next().ok_or_else(invalid_salt)?;
-    let remainder = parts.next().ok_or_else(invalid_salt)?;
+    let raw_version = parts.next().ok_or_else(invalid_salt_error)?;
+    let raw_cost = parts.next().ok_or_else(invalid_salt_error)?;
+    let remainder = parts.next().ok_or_else(invalid_salt_error)?;
     if parts.next().is_some() {
-        return Err(invalid_salt());
+        return Err(invalid_salt_error());
     }
 
     let version = match raw_version {
@@ -106,16 +143,21 @@ fn hashpw<'p>(
         b"2a" => bcrypt::Version::TwoA,
         b"2x" => bcrypt::Version::TwoX,
         _ => {
-            return Err(pyo3::exceptions::PyValueError::new_err("Invalid salt"));
+            return Err(invalid_salt_error());
         }
     };
     let cost = std::str::from_utf8(raw_cost)
-        .map_err(|_| pyo3::exceptions::PyValueError::new_err("Invalid salt"))?
+        .map_err(|_| invalid_salt_error())?
         .parse::<u32>()
-        .map_err(|_| pyo3::exceptions::PyValueError::new_err("Invalid salt"))?;
+        .map_err(|_| invalid_salt_error())?;
+
+    // The range used to be enforced only for freshly generated salts in
+    // `gensalt`; enforce it while parsing every hash so an out-of-range cost
+    // is reported as `InvalidCost` rather than the generic `Invalid salt`.
+    validate_cost(cost)?;
 
     if remainder.len() < 22 {
-        return Err(pyo3::exceptions::PyValueError::new_err("Invalid salt"));
+        return Err(invalid_salt_error());
     }
 
     // The last component can contain either just the salt, or the salt and
@@ -123,13 +165,13 @@ fn hashpw<'p>(
     // `gensalt`.
     let raw_salt = BASE64_ENGINE
         .decode(&remainder[..22])
-        .map_err(|_| pyo3::exceptions::PyValueError::new_err("Invalid salt"))?
+        .map_err(|_| invalid_salt_error())?
         .try_into()
-        .map_err(|_| pyo3::exceptions::PyValueError::new_err("Invalid salt"))?;
+        .map_err(|_| invalid_salt_error())?;
 
     let hashed = py
         .detach(|| bcrypt::hash_with_salt(password, cost, raw_salt))
-        .map_err(|_| pyo3::exceptions::PyValueError::new_err("Invalid salt"))?;
+        .map_err(|_| invalid_salt_error())?;
     Ok(pyo3::types::PyBytes::new(
         py,
         hashed.format_for_version(version).as_bytes(),
@@ -138,6 +180,14 @@ fn hashpw<'p>(
 
 #[pyo3::pyfunction]
 fn checkpw(py: pyo3::Python<'_>, password: &[u8], hashed_password: &[u8]) -> pyo3::PyResult<bool> {
+    // A password over bcrypt's 72-byte limit can never match a bcrypt hash.
+    // Fold that condition into `False` instead of raising: callers such as a
+    // login endpoint treat it exactly like a wrong password. Malformed hash
+    // strings still propagate as errors from `hashpw`.
+    if validate_password_length(password).is_err() {
+        return Ok(false);
+    }
+
     Ok(hashpw(py, password, hashed_password)?
         .as_bytes()
         .ct_eq(hashed_password)
@@ -154,6 +204,9 @@ fn kdf<'p>(
     rounds: u32,
     ignore_few_rounds: bool,
 ) -> pyo3::PyResult<pyo3::Bound<'p, pyo3::types::PyBytes>> {
+    // bcrypt-pbkdf is a PBKDF2-style KDF and does not share bcrypt's 72-byte
+    // password limit: passwords of any length (including the 400+ byte test
+    // vector) are accepted. Only an empty password is rejected here.
     if password.is_empty() || salt.is_empty() {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "password and salt must not be empty",
@@ -208,6 +261,11 @@ mod _bcrypt {
             "Modern(-ish) password hashing for your software and your servers",
         )?;
         m.add("__uri__", "https://github.com/pyca/bcrypt/")?;
+
+        m.add(
+            "InvalidCost",
+            m.py().get_type::<super::InvalidCost>(),
+        )?;
 
         // When updating this, also update pyproject.toml
         // This isn't named __version__ because passlib treats the existence of
